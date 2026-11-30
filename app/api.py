@@ -15,7 +15,7 @@ import os
 import re
 import threading
 import uuid
-
+from ti_unreleased import RELEASED_RTM_TEXT
 import pandas as pd
 from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
@@ -92,6 +92,8 @@ PARAM_KEYS_TVS = [
     ("IEC 61000-4-2",                    "IEC 61000-4-2"),
     ("Power Dissipation (Pd)",           "Peak Pulse Power"),
     ("Price ($/ku)",                     "Price ($/ku)"),
+    ("Sampling Date",                    "Sampling"),
+    ("RTM Date",                         "RTM"),
 ]
 PARAM_KEYS_ZENER = [
     ("Device Name",                      "Device Name"),
@@ -100,7 +102,10 @@ PARAM_KEYS_ZENER = [
     ("Tolerance",                        "Tolerance"),
     ("Power Dissipation (Pd)",           "Power (Pd)"),
     ("Price ($/ku)",                     "Price ($/ku)"),
+    ("Sampling Date",                    "Sampling"),
+    ("RTM Date",                         "RTM"),
 ]
+
 
 # Batch input columns, matching applesauce modes 2 and 4 and the output of
 # build_batch_input.py.
@@ -193,15 +198,23 @@ def _run_cross(part, competitor):
             continue
 
         ti_pin_str = "-"
+        # A released part is orderable now and samples no longer apply; a plan
+        # part carries its own dates on the row.
+        specs["Sampling Date"] = ""
+        specs["RTM Date"] = RELEASED_RTM_TEXT
         if pn_col:
             match_row = src_df[src_df[pn_col].astype(str).str.strip() == gpn.strip()]
             if not match_row.empty:
+                ti_row = match_row.iloc[0]
                 if pin_col:
-                    ti_pin_str = str(match_row.iloc[0][pin_col])
+                    ti_pin_str = str(ti_row[pin_col])
                 if ppp_col:
-                    ppp_val = str(match_row.iloc[0][ppp_col]).strip()
+                    ppp_val = str(ti_row[ppp_col]).strip()
                     if ppp_val not in ("-", "nan", ""):
                         specs["Power Dissipation (Pd)"] = _format_watts(ppp_val)
+                if ti_row.get("Unreleased", False) == True:
+                    specs["Sampling Date"] = str(ti_row.get("Sampling Date", "") or "")
+                    specs["RTM Date"] = str(ti_row.get("RTM Date", "") or "")
 
         specs["OPN"] = _generate_ti_opn(
             gpn, specs.get("Package", "-"), ti_pin_str,

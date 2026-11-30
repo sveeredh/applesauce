@@ -13,6 +13,7 @@ from find_package_matches import find_package_matches
 from parsing import safe_strip, is_blocked_competitor_package, requires_exact_package_match, normalize_package, normalize_structured_package, to_numeric_val, normalize_aos_package, normalize_amazing_package, normalize_diodes_package, normalize_nexperia_package, normalize_littelfuse_package, normalize_jiangsu_package, normalize_semtech_package
 from ti_scrape import load_excel_data, fetch_ti_specs_from_excel
 from ti_zener_scrape import fetch_ti_zener_specs_from_excel
+from ti_unreleased import load_ti_unreleased, merge_unreleased
 from central_scrape import fetch_central_specs, central_has_part
 from comchip_scrape import fetch_comchip_specs, comchip_has_part
 from aos_scrape import fetch_aos_specs_from_excel
@@ -43,8 +44,7 @@ from nichtek_scrape import fetch_nichtek_specs_from_excel
 from jjm_scrape import fetch_jjm_specs_from_excel, load_jjm_xlsx
 from inpaq_scrape import fetch_inpaq_specs_from_excel
 
-CACHE_DIR = ".applesauce_cache"
-
+CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".applesauce_cache")
 # ============================================================================
 # Canonical package classification (DigiKey <-> TI)
 #
@@ -681,6 +681,11 @@ def _classify_ti_package(ti_pkg_token, pin_val, ti_gpn=None):
     if norm_u.startswith("WSON"):
         # 15-pin is the only WSON TI still carries; the rest were renamed.
         return "WSON_15" if pin_val == 15 else None
+    # normalize_package reduces SMAF / SMBJ / SMB-FL to the plain JEDEC body.
+    if norm_u.startswith("SMA"):
+        return "SMA_2"
+    if norm_u.startswith("SMB"):
+        return "SMB_2"
 
     return None
 
@@ -726,6 +731,8 @@ CANONICAL_SUFFIX_MAP = {
     "UQFN_10": "RSER",
     "WQFN_12": "RSFR",
     "WSON_15": "DSMR",
+    "SMA_2": "DYPR",
+    "SMB_2": "DYQR",
 }
 
 def load_and_cache(cache_filename, source_path, force_reload, loader_func):
@@ -781,6 +788,7 @@ PACKAGE_DISPLAY_MAP = {
 
 TI_SPECS_DATABASE_FILE = "ti_specs.xlsx"
 TI_ZENER_SPECS_DATABASE_FILE = "ti_zener_specs.xlsx"
+TI_UNRELEASED_SPECS_FILE = "ti_unreleased_specs.xlsx"
 AOS_SPECS_DATABASE_FILE = "aos_specs.xlsx"
 AMAZING_SPECS_DATABASE_FILE = "amazing_specs.xlsx"
 DIODES_DL_DATABASE_FILE = "diodes_dl_specs.xlsx"
@@ -874,6 +882,24 @@ INPAQ_ESD_FILE = "inpaq_esd_specs.xlsx"
 INPAQ_AUTO_ESD_FILE = "inpaq_auto_esd_specs.xlsx"
 INPAQ_TVS_FILE = "inpaq_tvs_specs.xlsx"
 INPAQ_AUTO_TVS_FILE = "inpaq_auto_tvs_specs.xlsx"
+
+# The constants above are bare file names, which Python resolves against the
+# working directory -- so the tool only ran from the folder the sheets sat in.
+# They live in ../data now, beside this app/ folder, so each is rebased on the
+# real location once, here. Anything added above is picked up automatically.
+# APPLESAUCE_DATA_DIR overrides it where the layout differs (a host, a test).
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get("APPLESAUCE_DATA_DIR") or os.path.join(os.path.dirname(APP_DIR), "data")
+
+for _const_name, _const_value in list(globals().items()):
+    if (isinstance(_const_value, str)
+            and _const_name.isupper()
+            and _const_value.lower().endswith((".xlsx", ".xls", ".csv"))
+            and not os.path.isabs(_const_value)):
+        globals()[_const_name] = os.path.join(DATA_DIR, _const_value)
+
+if not os.path.isdir(DATA_DIR):
+    print(f"Warning: data folder not found at '{DATA_DIR}' -- no databases will load.")
 
 def is_similar_voltage(v1_str, v2_str, tolerance_percent=20, two_sided=True):
     """
@@ -2298,10 +2324,14 @@ def find_ti_alternatives(competitor_specs, ti_specs_df):
         if ti_part_num.upper().startswith(('UC', 'SN')):
             continue
         ti_pkg_excel_original = safe_strip(ti_row.get("Package name"))
+
+        ti_is_unreleased = ti_row.get("Unreleased", False) == True          # NEW
+
         ti_v_clamp_str = str(ti_row.get("Clamping voltage (V)", "inf"))
         ti_v_clamp = to_numeric_val(ti_v_clamp_str)
         vclamp_ok = ti_v_clamp <= (comp_v_clamp * VCLAMP_TOLERANCE) if comp_v_clamp != float('inf') else True
-
+        if ti_is_unreleased and ti_v_clamp == float('inf'):                 # NEW
+            vclamp_ok = True                                                # NEW
         ti_cap_str = str(ti_row.get("IO capacitance (typ) (pF)", "inf"))
         ti_cap = to_numeric_val(ti_cap_str)
         if comp_cap == float('inf'):
@@ -2313,6 +2343,9 @@ def find_ti_alternatives(competitor_specs, ti_specs_df):
             # Epsilon so a value sitting exactly on the limit is not lost to
             # float error (2.0 * 1.40 does not land exactly on 2.8).
             cap_ok = True if cap_headroom is None else (ti_cap <= comp_cap * cap_headroom + 1e-9)
+
+        if ti_is_unreleased and ti_cap == float('inf'):                     # NEW
+            cap_ok = True                                                   # NEW
 
         ti_vrw_str_excel = str(ti_row.get("Vrwm (V)", "-"))
         vrw_filter_passed = False
@@ -2532,8 +2565,8 @@ def find_ti_alternatives(competitor_specs, ti_specs_df):
 
 
 def manage_data_files(force_reload=False):
-    ti_file = "ti_specs.xlsx"
-    ti_zener_file = "ti_zener_specs.xlsx"
+    ti_file = TI_SPECS_DATABASE_FILE
+    ti_zener_file = TI_ZENER_SPECS_DATABASE_FILE
 
     if force_reload:
         print("\n--- Force reloading TI data files ---")
@@ -3119,6 +3152,13 @@ def load_all_dfs(force_reload=False):
 
     ti_zener_specs_df = load_and_cache("ti_zener_specs.pkl", TI_ZENER_SPECS_DATABASE_FILE, force_reload,
         lambda: load_excel_data(TI_ZENER_SPECS_DATABASE_FILE, header_row=10))
+        # The plan sheet is small and hand-maintained, so it is read fresh each
+    # start rather than cached, then appended to the released parts: from here
+    # on an unreleased part is just another row and the normal matching,
+    # scoring and OPN generation apply to it.
+    _unreleased_tvs_df, _unreleased_zener_df = load_ti_unreleased(TI_UNRELEASED_SPECS_FILE)
+    ti_specs_df = merge_unreleased(ti_specs_df, _unreleased_tvs_df)
+    ti_zener_specs_df = merge_unreleased(ti_zener_specs_df, _unreleased_zener_df)
 
     aos_specs_df = load_and_cache("aos_specs.pkl", AOS_SPECS_DATABASE_FILE, force_reload,
         lambda: load_excel_data(AOS_SPECS_DATABASE_FILE, header_row=6))
