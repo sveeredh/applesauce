@@ -1,20 +1,28 @@
 """
 ti_unreleased.py -- read the unreleased (plan) TI parts workbook.
 
-ti_unreleased_specs.xlsx is the roadmap sheet, not a parametric export: it is
-laid out for people, with a banner row, merged pillar cells and only the few
-parameters that are decided this early. This module turns it into two frames
-shaped like ti_specs.xlsx and ti_zener_specs.xlsx, so the ordinary matcher can
-score these parts alongside released ones.
+ti_unreleased_specs is the roadmap sheet, not a parametric export: it carries
+only the few parameters that are decided this early. This module turns it into
+two frames shaped like ti_specs.xlsx and ti_zener_specs.xlsx, so the ordinary
+matcher can score these parts alongside released ones.
+
+The sheet is read as a plain table -- one header row, one part per row:
+
+    Pillars | OPNs | Polarity | Package Name | Number of Channels |
+    Vrwm(V) | Cap (pF) | Samples | RTM
 
 What is derived rather than read:
-  Package     from the OPN's suffix (ESD2CANFD60DBZRQ1 -> DBZR -> SOT-23-3),
-              with the sheet's own Package Name column as the fallback.
+  Zener?      from the Pillars column: "Zeners" routes to the Zener frame,
+              everything else (ESD, TVS) to the TVS frame.
+  Package     from the Package Name column, worked backwards: the sheet's
+              three-letter code plus R is the OPN suffix (DBZ -> DBZR ->
+              SOT-23-3), with the suffix on the OPN itself as the fallback.
   GPN         the OPN with that suffix removed (-> ESD2CANFD60-Q1), so
-              _generate_ti_opn rebuilds the orderable number as the sheet has it.
-  Zener?      from the Pillars column, which is merged and so filled downward.
-  RTM         from the "NPDE - RTM Qn" banner the rows sit under.
-  Sampling    the quarter in the Samples column ("4Q26 - EO Nov" -> 4Q27).
+              _generate_ti_opn rebuilds the orderable number as the sheet
+              has it.
+
+Samples and RTM are passed through exactly as typed. A row with no Vrwm is
+skipped: without it there is nothing to cross on.
 
 Used by applesauce.load_all_dfs:
     tvs_df, zener_df = load_ti_unreleased(TI_UNRELEASED_SPECS_FILE)
@@ -25,15 +33,12 @@ import re
 
 import pandas as pd
 
-# The plan year every quarter in this file belongs to. Both dates are reported
-# as a quarter of this year, whatever year the cell itself names.
-UNRELEASED_PLAN_YEAR = "27"
-
 RELEASED_RTM_TEXT = "Available now!"
 
-# Header text -> the field it feeds. Matched against the header rows at the top
-# of the sheet, lowercased, so column order can change without breaking this.
+# Header text -> the field it feeds. Matched against the header row lowercased,
+# so column order can change without breaking this.
 _HEADER_KEYS = {
+    "pillar": ("pillars", "pillar"),
     "opn": ("opns", "opn"),
     "polarity": ("polarity",),
     "package": ("package name", "package"),
@@ -41,25 +46,54 @@ _HEADER_KEYS = {
     "vrwm": ("vrwm(v) or vz", "vrwm(v)", "vrwm", "vz"),
     "cap": ("cap (pf)", "cap(pf)", "cap"),
     "samples": ("samples", "sampling"),
-    "pillar": ("pillars", "pillar"),
-    "quarter": ("quarter",),
+    "rtm": ("rtm",),
 }
 
-_QUARTER_RE = re.compile(r"([1-4])\s*Q", re.IGNORECASE)      # 4Q26, 1Q, 4 Q 26
-_RTM_RE = re.compile(r"RTM\D{0,6}([1-4])", re.IGNORECASE)    # NPDE - RTM Q1
+# The workbook may be saved in any of these; .xlsb needs the pyxlsb engine.
+_EXTENSIONS = (".xlsx", ".xlsb", ".xlsm", ".xls")
 _SUFFIX_RE = re.compile(r"([A-Z]{4})$")
+
+# Every TI Zener is a 5% part, so the plan sheet does not carry a tolerance
+# column; the figure is the same for all of them.
+ZENER_TOLERANCE = "5"
+
+# Zener power is a property of the body, not of the voltage -- the related
+# products table on the datasheet gives one figure per package for the whole
+# family. Keyed on the canonical code's body so it does not depend on how the
+# package name happens to be spelled.
+#   BZX84Cx   SOT-23    430 mW      SZMM3Zx  SOD-323  300 mW
+#   BZX84WCx  SC-70     360 mW      SZMM5Zx  SOD-523  290 mW
+#   BZX884Cx  DFN1006   250 mW
+ZENER_PD_BY_PACKAGE = {
+    "SOT233": 0.43,
+    "SC703": 0.36,
+    "DFN1006": 0.25,
+    "SOD323": 0.30,
+    "SOD523": 0.29,
+}
+
+# An unreleased column is renamed to whatever the released sheet calls the same
+# thing before the two are concatenated. Without this a near-miss in spelling
+# makes a second column, and the matcher's "first column containing tolerance"
+# lookup finds the released one, reading every plan row as blank.
+_COLUMN_ALIASES = {
+    "Product or Part number": ("product or part number",),
+    "Package name": ("package name",),
+    "Pin count": ("pin count",),
+    "Tolerance": ("tolerance",),
+    "Pd (max) (W)": ("pd (max)",),
+    "Vz (nom) (V)": ("vz (nom)", "vz(", "vz "),
+    "Vrwm (V)": ("vrwm",),
+    "IO capacitance (typ) (pF)": ("io capacitance",),
+    "Bi-/uni-directional": ("bi-/uni", "directional"),
+    "Number of channels": ("number of channels",),
+}
 
 
 def _text(value):
     if value is None or (not isinstance(value, str) and pd.isna(value)):
         return ""
     return re.sub(r"\s+", " ", str(value)).strip()
-
-
-def _quarter_of(value):
-    """"4Q26 - EO Nov" -> "4Q27". Anything with no quarter in it -> ""."""
-    match = _QUARTER_RE.search(_text(value))
-    return f"{match.group(1)}Q{UNRELEASED_PLAN_YEAR}" if match else ""
 
 
 def _direction(value):
@@ -83,7 +117,7 @@ def _number(value):
 
 def _suffix_tables():
     """
-    (suffix -> [canonical codes], canonical -> TI package name, -> pin count).
+    (suffix -> [canonical codes], canonical -> TI package name).
 
     Imported from applesauce here rather than at module scope: applesauce
     imports this module, so a top-level import would be circular. By the time
@@ -99,26 +133,32 @@ def _suffix_tables():
 
 def _split_opn(opn, package_code, channels):
     """
-    OPN -> (GPN, TI package name, pin count).
+    OPN + the sheet's package code -> (GPN, TI package name, pin count,
+    canonical code).
 
-    The automotive Q1 is stripped first, so the four letters before it are the
+    The sheet's Package Name column holds the three-letter code, and the OPN
+    suffix is that code plus R -- so the package is read from the column and
+    the suffix only has to be recognised at the end of the OPN to be stripped
+    off. Where the column is blank the four letters of the OPN are used
+    instead. The automotive Q1 comes off first, so those four letters are the
     package suffix rather than "ARQ1". A suffix shared by several pin counts
-    (DRLR is every SOT-5X3) is settled by the channel count where there is one,
-    since a part needs a pin per channel plus a ground.
+    (DRLR is every SOT-5X3) is settled by the channel count, since a part
+    needs a pin per channel plus a ground.
     """
     by_suffix, canonical_to_pkg = _suffix_tables()
 
     flat = re.sub(r"[^A-Z0-9]", "", _text(opn).upper())
     base, auto = (flat[:-2], True) if flat.endswith("Q1") else (flat, False)
 
-    suffix_match = _SUFFIX_RE.search(base)
-    suffix = suffix_match.group(1) if suffix_match else ""
-    if suffix not in by_suffix:
-        # The sheet's own Package Name column holds the three-letter code.
-        code = re.sub(r"[^A-Z]", "", _text(package_code).upper())
-        suffix = f"{code}R" if f"{code}R" in by_suffix else ""
+    # Package Name first, the OPN's own last four letters second.
+    code = re.sub(r"[^A-Z]", "", _text(package_code).upper())
+    suffix = f"{code}R" if f"{code}R" in by_suffix else ""
+    if not suffix:
+        match = _SUFFIX_RE.search(base)
+        if match and match.group(1) in by_suffix:
+            suffix = match.group(1)
 
-    gpn = base[:-4] if (suffix_match and suffix == suffix_match.group(1)) else base
+    gpn = base[:-len(suffix)] if (suffix and base.endswith(suffix)) else base
     if auto:
         gpn += "-Q1"
 
@@ -133,24 +173,61 @@ def _split_opn(opn, package_code, channels):
                          by_pins[0])
 
     if not canonical:
-        return gpn, _text(package_code) or "-", None
-    return gpn, canonical_to_pkg(canonical), int(canonical.rsplit("_", 1)[1])
+        return gpn, _text(package_code) or "-", None, None
+    return gpn, canonical_to_pkg(canonical), int(canonical.rsplit("_", 1)[1]), canonical
 
 
-def _column_map(raw, scan_rows=6):
-    """Field name -> column index, read off whichever top rows hold headers."""
-    found = {}
+def _zener_pd(canonical, package_name):
+    """Pd in watts for a Zener body, or None for a package not in the table."""
+    body = canonical.rsplit("_", 1)[0] if canonical else ""
+    if body not in ZENER_PD_BY_PACKAGE:
+        # No canonical code -- fall back to the package name with its
+        # punctuation taken out, so "SOD-323" still finds "SOD323".
+        body = re.sub(r"[^A-Z0-9]", "", _text(package_name).upper())
+    return ZENER_PD_BY_PACKAGE.get(body)
+
+
+def _resolve_path(path):
+    """
+    The given path, or the same name under another spreadsheet extension.
+    Lets the file be saved as .xlsb or .xlsx without touching the constant.
+    """
+    if not path:
+        return None
+    if os.path.exists(path):
+        return path
+    stem = os.path.splitext(path)[0]
+    for ext in _EXTENSIONS:
+        if os.path.exists(stem + ext):
+            return stem + ext
+    return None
+
+
+def _read_workbook(path):
+    """The whole sheet, unheadered. .xlsb needs pyxlsb, which may be absent."""
+    # na_filter off so Samples and RTM come through as typed: pandas otherwise
+    # reads "N/A" as a missing value and the cell would report blank.
+    kwargs = {"header": None, "dtype": object, "na_filter": False}
+    if path.lower().endswith(".xlsb"):
+        kwargs["engine"] = "pyxlsb"
+    return pd.read_excel(path, **kwargs)
+
+
+def _header_row(raw, scan_rows=10):
+    """(row index, {field: column}) for the first row that looks like headers."""
     for row in range(min(scan_rows, len(raw))):
+        found = {}
         for col in range(raw.shape[1]):
             cell = _text(raw.iat[row, col]).lower()
             if not cell:
                 continue
             for field, names in _HEADER_KEYS.items():
-                if field in found:
-                    continue
-                if any(cell == name or cell.startswith(name) for name in names):
+                if field not in found and any(cell == name or cell.startswith(name)
+                                              for name in names):
                     found[field] = col
-    return found
+        if "opn" in found and "vrwm" in found:
+            return row, found
+    return None, {}
 
 
 def load_ti_unreleased(path):
@@ -159,66 +236,70 @@ def load_ti_unreleased(path):
     carrying Sampling Date, RTM Date and an Unreleased flag. Missing file or
     unreadable layout gives two empty frames, so the tool runs without it.
     """
-    if not path or not os.path.exists(path):
+    resolved = _resolve_path(path)
+    if not resolved:
         return pd.DataFrame(), pd.DataFrame()
 
     try:
-        raw = pd.read_excel(path, header=None, dtype=object)
+        raw = _read_workbook(resolved)
+    except ImportError:
+        print(f"Warning: '{os.path.basename(resolved)}' is an .xlsb file; "
+              f"run 'pip install pyxlsb' or save it as .xlsx.")
+        return pd.DataFrame(), pd.DataFrame()
     except Exception as exc:
-        print(f"Warning: could not read '{path}': {exc}")
+        print(f"Warning: could not read '{resolved}': {exc}")
         return pd.DataFrame(), pd.DataFrame()
 
-    cols = _column_map(raw)
-    if "opn" not in cols:
-        print(f"Warning: no OPNs column found in '{path}'.")
+    header_row, cols = _header_row(raw)
+    if header_row is None:
+        print(f"Warning: no OPNs/Vrwm header row found in '{resolved}'.")
         return pd.DataFrame(), pd.DataFrame()
 
     tvs_rows, zener_rows = [], []
+    skipped_no_vrwm = 0
     pillar = ""
-    rtm = ""
 
-    for row in range(len(raw)):
+    for row in range(header_row + 1, len(raw)):
         cell = lambda field: (raw.iat[row, cols[field]] if field in cols else None)
 
-        # The banner the block sits under carries the RTM quarter. Only a cell
-        # naming RTM may set it -- a group label like "ESD2IVN48-Q1" also holds
-        # a Q and a digit.
-        quarter_cell = _text(cell("quarter"))
-        rtm_match = _RTM_RE.search(quarter_cell) or (
-            _QUARTER_RE.search(quarter_cell) if "rtm" in quarter_cell.lower() else None)
-        if rtm_match:
-            rtm = f"{rtm_match.group(1)}Q{UNRELEASED_PLAN_YEAR}"
-
-        # Pillars is merged down its block, so it only reads on the first row.
+        # One pillar per row now, but a blank carries the last one down rather
+        # than silently filing an ESD part as a Zener or the reverse.
         if _text(cell("pillar")):
             pillar = _text(cell("pillar"))
 
         opn = _text(cell("opn"))
-        if not opn or opn.lower() in ("opns", "opn"):
+        if not opn:
+            continue
+
+        # No working voltage, nothing to cross on -- the part is not offered.
+        vrwm = _number(cell("vrwm"))
+        if vrwm is None:
+            skipped_no_vrwm += 1
             continue
 
         channels = _number(cell("channels"))
-        gpn, package, pins = _split_opn(opn, cell("package"), channels)
-        vrwm = _number(cell("vrwm"))
+        gpn, package, pins, canonical = _split_opn(opn, cell("package"), channels)
 
         record = {
             "Product or Part number": gpn,
             "Package name": package,
             "Pin count": pins,
-            "Sampling Date": _quarter_of(cell("samples")),
-            "RTM Date": rtm,
+            # Both pass through exactly as typed, "N/A" and blanks included.
+            "Sampling Date": _text(cell("samples")),
+            "RTM Date": _text(cell("rtm")),
             "Unreleased": True,
         }
 
         if "zener" in pillar.lower():
             record["Vz (nom) (V)"] = vrwm
+            record["Tolerance"] = ZENER_TOLERANCE
+            record["Pd (max) (W)"] = _zener_pd(canonical, package)
             zener_rows.append(record)
             continue
 
-        cap = _number(cell("cap"))
         record.update({
             "Vrwm (V)": vrwm,
-            "IO capacitance (typ) (pF)": cap,
+            "IO capacitance (typ) (pF)": _number(cell("cap")),
             "Bi-/uni-directional": _direction(cell("polarity")),
             "Number of channels": int(channels) if channels else None,
         })
@@ -226,8 +307,9 @@ def load_ti_unreleased(path):
 
     tvs_df = pd.DataFrame(tvs_rows)
     zener_df = pd.DataFrame(zener_rows)
+    skipped = f", skipped {skipped_no_vrwm} with no Vrwm" if skipped_no_vrwm else ""
     print(f"Loaded {len(tvs_df)} unreleased ESD/TVS and {len(zener_df)} "
-          f"unreleased Zener parts from '{os.path.basename(path)}'.")
+          f"unreleased Zener parts from '{os.path.basename(resolved)}'{skipped}.")
     return tvs_df, zener_df
 
 
@@ -240,6 +322,19 @@ def merge_unreleased(released_df, unreleased_df):
         return released_df
     if released_df is None or released_df.empty:
         return unreleased_df.copy()
+
+    # Line each column up with the released sheet's own spelling first.
+    renames = {}
+    for col, aliases in _COLUMN_ALIASES.items():
+        if col not in unreleased_df.columns or col in released_df.columns:
+            continue
+        existing = next((c for c in released_df.columns
+                         if any(alias in str(c).lower() for alias in aliases)), None)
+        if existing:
+            renames[col] = existing
+    if renames:
+        unreleased_df = unreleased_df.rename(columns=renames)
+
     merged = pd.concat([released_df, unreleased_df], ignore_index=True, sort=False)
     if "Unreleased" in merged.columns:
         merged["Unreleased"] = merged["Unreleased"].fillna(False)

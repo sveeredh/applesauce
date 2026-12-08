@@ -681,11 +681,12 @@ def _classify_ti_package(ti_pkg_token, pin_val, ti_gpn=None):
     if norm_u.startswith("WSON"):
         # 15-pin is the only WSON TI still carries; the rest were renamed.
         return "WSON_15" if pin_val == 15 else None
-    # normalize_package reduces SMAF / SMBJ / SMB-FL to the plain JEDEC body.
-    if norm_u.startswith("SMA"):
-        return "SMA_2"
-    if norm_u.startswith("SMB"):
-        return "SMB_2"
+    # <-- NEW: normalize_package has already reduced SMAF / CSMA / SMB-FL
+    #     to the plain JEDEC body by the time it gets here.
+    if norm_u.startswith("SMA"):                                    # NEW
+        return "SMA_2"                                              # NEW
+    if norm_u.startswith("SMB"):                                    # NEW
+        return "SMB_2"                                              # NEW
 
     return None
 
@@ -2864,6 +2865,10 @@ def _get_suffix(norm_pkg, pin_val, ti_gpn):
         return "RSFR"
     elif norm_pkg.startswith("WSON"):
         if pin_val == 15:  return "DSMR"
+    elif norm_pkg.startswith("SMA"):          # NEW -- normalize_package has
+        return "DYPR"                         # NEW    already cut SMAF to SMA
+    elif norm_pkg.startswith("SMB"):          # NEW
+        return "DYQR"                         # NEW
     return None
 
 
@@ -2988,6 +2993,8 @@ def _canonical_to_ti_pkg(canonical_code):
         "SC706":  "SC70-6",
         "SOD323": "SOD323",
         "SOD523": "SOD523",
+        "SMA":    "SMAF",                                           # NEW
+        "SMB":    "SMBF", 
         "SOT886": "SOT886",
         "SOT523": "SOT-5X3",
         "SOT553": "SOT-5X3",

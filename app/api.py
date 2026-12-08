@@ -114,6 +114,23 @@ BATCH_NAME_COL = "Competitor Name"
 
 _W_VALUE_RE = re.compile(r'^\s*([\d.]+)\s*W?\s*$', re.IGNORECASE)
 
+# SMA/SMB/SMC TVS diodes are rated on the 10/1000 us surge waveform; only the
+# data-line parts use 8/20 us. The scrapers label everything 8/20, so the
+# waveform is corrected for these bodies at display time.
+_SURGE_8_20_RE = re.compile(r"\(\s*8\s*/\s*20\s*[µu]?s\s*\)", re.IGNORECASE)
+_SMX_SURGE_TEXT = "(10/1000µs)"
+_SMX_BODIES = ("SMA", "SMB", "SMC")
+
+
+def _fix_smx_surge(specs):
+    """Rewrite the surge waveform on an SMx part, in place."""
+    if normalize_package(specs.get("Package", "")) not in _SMX_BODIES:
+        return
+    surge = str(specs.get("IEC 61000-4-5", "-")).strip()
+    if not surge or surge == "-":
+        return
+    fixed, count = _SURGE_8_20_RE.subn(_SMX_SURGE_TEXT, surge)
+    specs["IEC 61000-4-5"] = fixed if count else f"{surge} {_SMX_SURGE_TEXT}"
 
 # -- Helpers -----------------------------------------------------------------
 def _format_watts(val_str):
@@ -198,14 +215,18 @@ def _run_cross(part, competitor):
             continue
 
         ti_pin_str = "-"
-        # A released part is orderable now and samples no longer apply; a plan
-        # part carries its own dates on the row.
         specs["Sampling Date"] = ""
         specs["RTM Date"] = RELEASED_RTM_TEXT
         if pn_col:
             match_row = src_df[src_df[pn_col].astype(str).str.strip() == gpn.strip()]
             if not match_row.empty:
-                ti_row = match_row.iloc[0]
+                # A GPN can be in both sheets -- a released part the plan also
+                # carries. The plan row is the one with dates on it, so prefer
+                # it; without this the released copy comes first and wins.
+                plan_rows = (match_row[match_row["Unreleased"] == True]
+                             if "Unreleased" in match_row.columns
+                             else match_row.iloc[0:0])
+                ti_row = plan_rows.iloc[0] if not plan_rows.empty else match_row.iloc[0]
                 if pin_col:
                     ti_pin_str = str(ti_row[pin_col])
                 if ppp_col:
@@ -231,7 +252,7 @@ def _run_cross(part, competitor):
             chosen = next((p for p in pkg_list
                            if _classify_ti_package(p, None) == comp_canonical), None) or pkg_list[0]
             specs["Package"] = PACKAGE_DISPLAY_MAP.get(normalize_package(chosen), chosen)
-
+        _fix_smx_surge(specs) 
         alt_specs_list.append(specs)
         alt_codes.append(
             _get_replacement_type(comp_specs, specs, is_zener,
@@ -239,6 +260,7 @@ def _run_cross(part, competitor):
         )
 
     comp_specs["Package"] = _canonical_to_ti_pkg(comp_specs.get("Canonical Package")) or original_pkg
+    _fix_smx_surge(comp_specs)   
     return comp_specs, param_keys, alt_specs_list, alt_codes
 
 
