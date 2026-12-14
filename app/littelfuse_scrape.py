@@ -140,14 +140,25 @@ def _lf_vrwm_from_pn(part_number):
     # A four-digit code. With no hyphen an SP part splits as xxyy, where xx is
     # the voltage and yy the channel count (SP0502BAHT = 5 V, 2 channels).
     # Everywhere else the code indexes the table.
+        # A four-digit code. The table is consulted FIRST, for every prefix: a code
+    # listed there is a stated fact about that part and outranks any structural
+    # guess. Only a code the table does not carry falls through to the
+    # structural rule, where an SP part with no hyphen splits as xxyy -- xx the
+    # voltage, yy the channel count (SP0502BAHT = 5 V, 2 channels).
+    #
+    # The split used to run first for SP/SPHV, which shadowed 94 of the 98
+    # four-digit entries: SP2525NUTG read as 25 V off "25" instead of the 2.5 V
+    # the table states for 2525.
     code = re.match(r'^(\d{4})(L?)', core)
     if code:
-        if prefix in ("SP", "SPHV") and not has_hyphen:
-            return float(code.group(1)[:2])
         with_l = code.group(1) + code.group(2)
         if with_l in _LF_CODE_VRWM:
             return _LF_CODE_VRWM[with_l]
-        return _LF_CODE_VRWM.get(code.group(1))
+        if code.group(1) in _LF_CODE_VRWM:
+            return _LF_CODE_VRWM[code.group(1)]
+        if prefix in ("SP", "SPHV") and not has_hyphen:
+            return float(code.group(1)[:2])
+        return None
 
     return None
 

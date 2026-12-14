@@ -26,6 +26,7 @@ from applesauce import (
     _COMPETITOR_NAME_ALIASES,
     find_ti_alternatives,
     find_ti_zener_alternatives,
+    find_mmbz_direct_cross,
     _generate_ti_opn,
     _get_replacement_type,
     _canonical_to_ti_pkg,
@@ -33,14 +34,15 @@ from applesauce import (
     _classify_digikey_package,
     _classify_ti_package,
     canonical_competitor_name,
-    is_no_cross_part,
     PACKAGE_DISPLAY_MAP,
+    NO_CROSS_REASON_KEY,
     load_all_dfs,
     manage_data_files,
+    order_by_replacement_code
 )
 from ti_scrape import fetch_ti_specs_from_excel
 from ti_zener_scrape import fetch_ti_zener_specs_from_excel
-from parsing import normalize_package, is_blocked_competitor_package
+from parsing import normalize_package
 
 app = Flask(__name__)
 CORS(app)
@@ -152,24 +154,14 @@ REASON_NO_PART = "No part number"
 REASON_NO_COMPETITOR = "No competitor name"
 REASON_UNKNOWN_COMPETITOR = "Competitor not in database"
 REASON_PART_NOT_FOUND = "No specs found for part"
-REASON_NO_CROSS_FAMILY = "Cannot compete: no-cross part family"
-REASON_BLOCKED_PACKAGE = "Cannot compete: SMx / DO- package"
 REASON_SPEC_GAP = "Cannot compete: spec gap"
 REASON_ERROR = "Error during lookup"
 
-
-def _no_cross_reason(comp_specs):
-    """
-    Why find_ti_alternatives came back empty for a part it did have specs for.
-    Mirrors the two early exits at the top of that function; anything past
-    them means no TI part cleared the parametric filters.
-    """
-    if is_no_cross_part(comp_specs.get("Device Name", "")):
-        return REASON_NO_CROSS_FAMILY
-    if (is_blocked_competitor_package(comp_specs.get("Package"))
-            or is_blocked_competitor_package(comp_specs.get("Canonical Package"))):
-        return REASON_BLOCKED_PACKAGE
-    return REASON_SPEC_GAP
+# The finders write NO_CROSS_REASON_KEY onto comp_specs themselves and say
+# exactly which gate stopped the part ("through-hole diode...", "SOD-123
+# package...", "no TI part within standoff voltage (Vrwm)"). There is no local
+# copy of that logic here: a second guess could only mirror the gates
+# approximately, and would overwrite the precise reason with a vaguer one.
 
 
 # -- Shared cross logic ------------------------------------------------------
@@ -183,17 +175,29 @@ def _run_cross(part, competitor):
         return None, None, [], []
 
     is_zener = "zener" in str(comp_specs.get("Source File", "")).lower()
+
     original_pkg = comp_specs.get("Package", "-")
+    # Kept so a no-cross reason can name the package the way the sheet spells
+    # it ("SOD-123"), not the normalized "SOD123".
+    comp_specs["Original Package"] = original_pkg
     comp_specs["Package"] = _canonical_to_ti_pkg_with_pins(
         comp_specs.get("Canonical Package") or _classify_digikey_package(original_pkg, "")
     ) or normalize_package(original_pkg)
 
-    alts = (find_ti_zener_alternatives(comp_specs, ti_zener_specs_df) if is_zener
-            else find_ti_alternatives(comp_specs, ti_specs_df))
+        # An MMBZ clamp crosses to the TI part of the same name, ahead of any
+    # parametric search. It also has to be looked up in the ESD/TVS database
+    # whatever the competitor's own sheet calls it: onsemi files MMBZ15VALT1G
+    # as a zener, while TI keeps the MMBZ family on the ESD/TVS side.
+    alts = find_mmbz_direct_cross(comp_specs, ti_specs_df)
+    if alts:
+        is_zener = False
+    else:
+        alts = (find_ti_zener_alternatives(comp_specs, ti_zener_specs_df) if is_zener
+                else find_ti_alternatives(comp_specs, ti_specs_df))
     if not alts:
-        # Worked out here, while Package still holds the normalized value
-        # find_ti_alternatives just checked; it is reset for display below.
-        comp_specs["No Cross Reason"] = _no_cross_reason(comp_specs)
+        # The finder has already recorded why. setdefault only covers an empty
+        # list arriving without one.
+        comp_specs.setdefault(NO_CROSS_REASON_KEY, REASON_SPEC_GAP)
 
     param_keys = PARAM_KEYS_ZENER if is_zener else PARAM_KEYS_TVS
     src_df = ti_zener_specs_df if is_zener else ti_specs_df
@@ -214,12 +218,30 @@ def _run_cross(part, competitor):
         if not specs:
             continue
 
+                # The package cell of the row the matcher actually chose. A GPN can be
+        # listed once per body -- ESDS5V0U is in the plan twice, as DPY
+        # (DFN1006) and DYA (SOD523) -- and both fetch_ti_specs_from_excel and
+        # the plan_rows pick below take the FIRST row for the GPN, which need
+        # not be the one that matched the competitor. Everything that depends
+        # on the body (displayed package, pin count, OPN suffix) is taken from
+        # this cell instead.
+        matched_pkg_cell = str(alt.get("package") or "").strip()
+
         ti_pin_str = "-"
         specs["Sampling Date"] = ""
         specs["RTM Date"] = RELEASED_RTM_TEXT
         if pn_col:
             match_row = src_df[src_df[pn_col].astype(str).str.strip() == gpn.strip()]
             if not match_row.empty:
+                # Narrow to the matched body first, so the pin count and dates
+                # come off that row rather than off whichever row sorts first.
+                pkg_col = next((c for c in src_df.columns
+                                if "package name" in str(c).lower()), None)
+                if matched_pkg_cell and pkg_col:
+                    same_body = match_row[
+                        match_row[pkg_col].astype(str).str.strip() == matched_pkg_cell]
+                    if not same_body.empty:
+                        match_row = same_body
                 # A GPN can be in both sheets -- a released part the plan also
                 # carries. The plan row is the one with dates on it, so prefer
                 # it; without this the released copy comes first and wins.
@@ -236,7 +258,10 @@ def _run_cross(part, competitor):
                 if ti_row.get("Unreleased", False) == True:
                     specs["Sampling Date"] = str(ti_row.get("Sampling Date", "") or "")
                     specs["RTM Date"] = str(ti_row.get("RTM Date", "") or "")
-
+        # The matched row's body wins over whatever the GPN lookup returned, so
+        # the OPN suffix is generated for the package that actually matched.
+        if matched_pkg_cell:
+            specs["Package"] = matched_pkg_cell
         specs["OPN"] = _generate_ti_opn(
             gpn, specs.get("Package", "-"), ti_pin_str,
             comp_specs.get("Package", ""), comp_specs.get("Canonical Package"))
@@ -249,18 +274,27 @@ def _run_cross(part, competitor):
                 (_classify_digikey_package(normalize_package(p.strip()), "")
                  for p in original_pkg.split(",")
                  if _classify_digikey_package(normalize_package(p.strip()), "")), None)
-            chosen = next((p for p in pkg_list
-                           if _classify_ti_package(p, None) == comp_canonical), None) or pkg_list[0]
+            # `comp_canonical and` matters: an unclassifiable competitor package
+            # leaves it None, and _classify_ti_package also returns None for a
+            # body it cannot classify, so without the guard the first
+            # unclassifiable TI body "matches" None and wins.
+            chosen = (next((p for p in pkg_list
+                            if comp_canonical
+                            and _classify_ti_package(p, None) == comp_canonical), None)
+                      or pkg_list[0])
             specs["Package"] = PACKAGE_DISPLAY_MAP.get(normalize_package(chosen), chosen)
         _fix_smx_surge(specs) 
         alt_specs_list.append(specs)
+                # A name match fixes its own grade; everything else is judged on specs.
         alt_codes.append(
-            _get_replacement_type(comp_specs, specs, is_zener,
-                                  alt.get("is_package_match", False)) or "-"
+            alt.get("force_replacement_code")
+            or _get_replacement_type(comp_specs, specs, is_zener,
+                                     alt.get("is_package_match", False))
+            or "-"
         )
-
     comp_specs["Package"] = _canonical_to_ti_pkg(comp_specs.get("Canonical Package")) or original_pkg
     _fix_smx_surge(comp_specs)   
+    alt_specs_list, alt_codes = order_by_replacement_code(alt_specs_list, alt_codes)
     return comp_specs, param_keys, alt_specs_list, alt_codes
 
 
@@ -302,6 +336,8 @@ def cross():
         "competitor_name": canonical_competitor_name(competitor),
         "alternatives": _alt_names(alt_specs_list),
         "replacement_codes": alt_codes,
+        "no_cross_reason": (comp_specs.get(NO_CROSS_REASON_KEY)
+                            if not alt_specs_list else None),
     })
 
 
@@ -316,6 +352,26 @@ def specs():
     comp_specs, param_keys, alt_specs_list, alt_codes = _run_cross(part, competitor)
     if comp_specs is None:
         return jsonify({"error": f"Could not find specs for '{part}'"}), 404
+
+    if not alt_specs_list:
+        # Nothing to compare against, so there is no comparison table. A grid
+        # of dashes says nothing the reason does not say better. The
+        # competitor's own specs still go back, so the page can show the part
+        # it found alongside why it has no cross.
+        return jsonify({
+            "competitor_part": part,
+            "competitor_name": canonical_competitor_name(competitor),
+            "no_cross": True,
+            "no_cross_reason": comp_specs.get(NO_CROSS_REASON_KEY, REASON_SPEC_GAP),
+            "competitor_rows": [
+                {"label": label,
+                 "comp": (str(comp_specs.get(key, "-")).upper()
+                          if key == "Device Name" else comp_specs.get(key, "-"))}
+                for key, label in param_keys
+            ],
+            "rows": [],
+            "alt_names": [],
+        })
 
     rows = []
     for key, label in param_keys:
@@ -381,7 +437,7 @@ def _process_batch_job(job_id, df):
                     result["reason"] = (REASON_PART_NOT_FOUND if competitor_key(raw_name)
                                         else REASON_UNKNOWN_COMPETITOR)
                 elif not alt_specs_list:
-                    result["reason"] = comp_specs.get("No Cross Reason") or REASON_SPEC_GAP
+                    result["reason"] = comp_specs.get(NO_CROSS_REASON_KEY) or REASON_SPEC_GAP
 
             opns = _alt_names(alt_specs_list) + ["-", "-", "-"]
             codes = list(alt_codes) + ["-", "-", "-"]

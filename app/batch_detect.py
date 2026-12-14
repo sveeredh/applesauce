@@ -29,8 +29,22 @@ _MIN_NAME_RATIO = 0.5        # share of cells that must name a known competitor
 _MIN_PART_RATIO = 0.25       # share of sampled cells that must be real parts
 
 # Header text accepted as-is, so a file in the documented format skips detection.
-_PART_HEADERS = {"competitor parts", "competitor part", "part names", "part name"}
-_NAME_HEADERS = {"competitor name", "competitor", "manufacturer"}
+# Lowercase only: header cells are lowercased before they are looked up, so a
+# hint with a capital in it could never match. Ordered most specific first --
+# the first hint that matches wins, so "manufacturer number mpn" is tried
+# before the bare "mpn" that also appears over a quote block.
+_PART_HEADERS = ("competitor parts", "competitor part", "part names", "part name",
+                 "manufacturer number mpn", "manufacturer part number",
+                 "manufacturer number", "manufacturer part", "mfr part",
+                 "mfg part", "part number", "mpn")
+_NAME_HEADERS = ("competitor name", "competitor", "manufacturer name",
+                 "mfr name", "supplier name", "vendor name", "manufacturer")
+
+# Headers naming someone else's part or a proposed replacement, never the
+# competitor part being crossed.
+_HEADER_EXCLUDE = ("approved", "alternative", "alternate", "cross", "roadmap",
+                   "recommend", "replacement", "existing", "availability",
+                   "inventory", "price", "vendor no")
 
 _ALIAS_TO_KEY = {}
 for _canonical, _aliases in _COMPETITOR_NAME_ALIASES.items():
@@ -115,12 +129,32 @@ def _detect_batch_columns(raw, all_dfs):
     """
     cell = lambda r, c: str(raw.iat[r, c]).strip() if pd.notna(raw.iat[r, c]) else ""
 
-    # Fast path: the documented headers, anywhere in the first few rows.
+    # Fast path: a recognisable header, anywhere in the first few rows. An exact
+    # hit wins over a substring one, so "Manufacturer name" is preferred to
+    # "Manufacturer name (secondary)"; the leftmost column wins a tie, which on
+    # a wide RFQ is the real column rather than a later quote block.
+    def _pick(headers, hints):
+        for h in hints:
+            for text, c in headers:
+                if text == h:
+                    return c
+        for h in hints:
+            for text, c in headers:
+                if h in text:
+                    return c
+        return None
+
     for r in range(min(10, len(raw))):
-        headers = {cell(r, c).lower(): c for c in range(raw.shape[1]) if cell(r, c)}
-        part_col = next((headers[h] for h in _PART_HEADERS if h in headers), None)
-        name_col = next((headers[h] for h in _NAME_HEADERS if h in headers), None)
+        headers = []
+        for c in range(raw.shape[1]):
+            text = re.sub(r"\s+", " ", cell(r, c)).strip().lower()
+            if text and not any(x in text for x in _HEADER_EXCLUDE):
+                headers.append((text, c))
+        part_col = _pick(headers, _PART_HEADERS)
+        name_col = _pick(headers, _NAME_HEADERS)
         if part_col is not None and name_col is not None and part_col != name_col:
+            print(f"Batch detect: header row {r} -> part column {part_col}, "
+                  f"competitor column {name_col}.")
             return part_col, name_col, r + 1, r
 
     scan = range(min(_DETECT_SCAN_ROWS, len(raw)))
@@ -176,20 +210,67 @@ def _detect_batch_columns(raw, all_dfs):
     return best_part[0], name_col, first_data_row, header_row
 
 
+_TI_KEYS = {k for k in (competitor_key("texas instruments"), competitor_key("ti")) if k}
+
+
+def _sheet_rank(raw):
+    """Score a sheet: (non-TI competitor cells, all competitor cells) of its best column.
+
+    Workbooks often lead with a TI-only tab and keep the real RFQ further along.
+    The tab worth crossing is the one naming the most non-TI manufacturers.
+    """
+    best = (0, 0)
+    for col in raw.columns:
+        keys = [competitor_key(v) for v in raw[col]]
+        keys = [k for k in keys if k]
+        if not keys:
+            continue
+        rank = (sum(1 for k in keys if k not in _TI_KEYS), len(keys))
+        if rank > best:
+            best = rank
+    return best
+
+
 def read_batch_file(upload, all_dfs):
     """Uploaded file -> (DataFrame with the two standard columns, detection note)."""
     data = upload.read()
+    sheet_name = None
     if upload.filename.lower().endswith(".csv"):
         raw = pd.read_csv(io.BytesIO(data), header=None, dtype=str,
                           encoding="utf-8-sig", on_bad_lines="skip")
+        raw = raw.dropna(how="all").dropna(axis=1, how="all").reset_index(drop=True)
+        raw.columns = range(raw.shape[1])
+        if raw.empty:
+            raise ValueError("The file is empty.")
+        part_col, name_col, start, header_row = _detect_batch_columns(raw, all_dfs)
     else:
-        raw = pd.read_excel(io.BytesIO(data), header=None, dtype=str)
-    raw = raw.dropna(how="all").dropna(axis=1, how="all").reset_index(drop=True)
-    raw.columns = range(raw.shape[1])
-    if raw.empty:
-        raise ValueError("The file is empty.")
-
-    part_col, name_col, start, header_row = _detect_batch_columns(raw, all_dfs)
+        sheets = pd.read_excel(io.BytesIO(data), sheet_name=None, header=None, dtype=str)
+        candidates = []
+        for name, sheet in sheets.items():
+            sheet = sheet.dropna(how="all").dropna(axis=1, how="all").reset_index(drop=True)
+            if sheet.empty:
+                continue
+            sheet.columns = range(sheet.shape[1])
+            candidates.append((name, sheet))
+        if not candidates:
+            raise ValueError("The file is empty.")
+        candidates.sort(key=lambda item: _sheet_rank(item[1]), reverse=True)
+        if len(candidates) > 1:
+            print("Sheets found: "
+                  + ", ".join(f"'{n}' ({len(s)} rows)" for n, s in candidates))
+        raw = None
+        last_error = None
+        for name, sheet in candidates:
+            try:
+                part_col, name_col, start, header_row = _detect_batch_columns(sheet, all_dfs)
+            except ValueError as exc:
+                last_error = exc
+                continue
+            raw, sheet_name = sheet, name
+            print(f"Reading sheet '{name}'.")
+            break
+        if raw is None:
+            raise last_error or ValueError("The file is empty.")
 
     body = raw.iloc[start:]
     batch_df = pd.DataFrame({
@@ -203,4 +284,6 @@ def read_batch_file(upload, all_dfs):
         "part_column": _column_label(raw, part_col, header_row),
         "competitor_column": _column_label(raw, name_col, header_row),
     }
+    if sheet_name:
+        detected["sheet"] = sheet_name
     return batch_df, detected

@@ -1365,15 +1365,15 @@ _COMPETITOR_NAME_ALIASES = {
     "INPAQ Technology Co Ltd": ["inpaq", "inpaq technology"],
     "Jiangsu Changjiang Electronics Technology Co Ltd": ["jiangsu", "jsu"],
     "Jiangsu Jiejie Microelectronics Co Ltd": ["jjm", "jiejie", "jie jie"],
-    "Leshan Radio Co Ltd": ["leshan", "lrc"],
+    "Leshan Radio Co Ltd": ["leshan", "lrc", "leshan radio"],
     "Littelfuse Inc": ["littelfuse", "lf"],
-    "Micro Commercial Components Corp": ["mcc"],
+    "Micro Commercial Components Corp": ["mcc", "micro", "micro commercial components"],
     "Nexperia": ["nexperia"],
     "NichTek": ["nichtek"],
     "Onsemi": ["onsemi", "on semi"],
-    "Panjit International Inc": ["panjit"],
+    "Panjit International Inc": ["panjit", "pan-jit"],
     "Semtech Corp": ["semtech"],
-    "Stmicroelectronics": ["stm"],
+    "Stmicroelectronics": ["stm", "stmicroelectronics", "stmicro", "st micro", "st microelectronics"],
     "Vishay Semiconductors": ["vishay"],
     "Yangzhou Yangjie Electronics Co Ltd": ["yangjie", "yj"],
     "Yenyo Technology": ["yenyo"],
@@ -1930,12 +1930,44 @@ def is_no_cross_part(part_name):
         return True
     return normalized.startswith(NO_CROSS_PREFIXES)
 
+NO_CROSS_REASON_KEY = "No Cross Reason"
+
+# reject_counts keys -> the wording that goes in front of a person.
+_REJECT_LABELS = {
+    "clamping": "clamping voltage",
+    "capacitance": "capacitance",
+    "Vrwm": "standoff voltage (Vrwm)",
+}
+
+
+def _comp_pkg_text(competitor_specs):
+    """The competitor package in a form fit to print inside a reason."""
+    pkg = competitor_specs.get("Original Package") or competitor_specs.get("Package")
+    if isinstance(pkg, dict):
+        pkg = pkg.get("type") or pkg.get("name")
+    pkg = safe_strip(pkg)
+    return pkg if pkg and pkg != "-" else "its"
+
+
+def _no_cross(competitor_specs, reason):
+    """
+    Records WHY a part got no cross, prints it, and returns the empty list the
+    callers already expect.
+
+    The reason is written onto competitor_specs rather than returned, so every
+    front end -- the CLI table, the batch export, the web UI -- can read it off
+    the dict it is already holding, without the finders needing a second return
+    value and without every call site changing shape.
+    """
+    competitor_specs[NO_CROSS_REASON_KEY] = reason
+    print(f"No cross: {reason}")
+    return []
 
 def find_ti_zener_alternatives(competitor_specs, ti_zener_specs_df):
     comp_device_name = competitor_specs.get("Device Name", "-")
+    competitor_specs.pop(NO_CROSS_REASON_KEY, None)
     if is_no_cross_part(comp_device_name):
-        print(f"'{comp_device_name}' starts with a no-cross prefix - not crossed.")
-        return []
+        return _no_cross(competitor_specs, "through-hole diode - TI's portfolio is surface-mount only")
 
     # SMx (SMA/SMB/SMC/SMD/SMF/SM8) and DO- bodies are never crossed. Both the
     # normalized package and the canonical code are checked: normalization
@@ -1943,11 +1975,10 @@ def find_ti_zener_alternatives(competitor_specs, ti_zener_specs_df):
     # actually spell the body out.
     if is_blocked_competitor_package(competitor_specs.get("Package")) or \
             is_blocked_competitor_package(competitor_specs.get("Canonical Package")):
-        print(f"'{comp_device_name}' is an SMx / DO- package - not crossed.")
-        return []
+        return _no_cross(competitor_specs, f"{_comp_pkg_text(competitor_specs)} package - TI has no part in this body")
 
     if ti_zener_specs_df is None or ti_zener_specs_df.empty:
-        return []
+        return _no_cross(competitor_specs, "TI Zener parametric data is unavailable")
 
     print("\n--- Starting TI Zener Diode Search ---")
 
@@ -1984,7 +2015,7 @@ def find_ti_zener_alternatives(competitor_specs, ti_zener_specs_df):
 
     if comp_vz is None:
         print("Competitor Zener Voltage (Vz) is not available. Cannot find alternatives.")
-        return []
+        return _no_cross(competitor_specs, "competitor Zener voltage (Vz) is not available")
 
     part_num_col = next((c for c in ti_zener_specs_df.columns if 'product or part number' in c.lower()), None)
     pkg_col = next((c for c in ti_zener_specs_df.columns if 'package name' in c.lower()), None)
@@ -1994,7 +2025,7 @@ def find_ti_zener_alternatives(competitor_specs, ti_zener_specs_df):
 
     if not all([part_num_col, pkg_col, vz_col, tol_col, pd_col]):
         print("! Warning: One or more required columns not found in the TI Zener database.")
-        return []
+        return _no_cross(competitor_specs, "the TI Zener database is missing one or more required columns")
 
     _, package_matches_df, _ = find_package_matches(comp_pkg_alias, ti_zener_specs_df)
     if package_matches_df.empty:
@@ -2056,15 +2087,30 @@ def find_ti_zener_alternatives(competitor_specs, ti_zener_specs_df):
                 "pd": ti_row.get(pd_col, '-'),
                 "is_automotive": ti_is_automotive
             })
-
+    if potential_alternatives:
+        _seen = set()
+        _unique = []
+        for _alt in sorted(potential_alternatives,
+                           key=lambda x: (x.get("is_package_match", False), x["score"]),
+                           reverse=True):
+            _gpn = str(_alt["part_number"]).strip().upper()
+            if _gpn in _seen:
+                continue
+            _seen.add(_gpn)
+            _unique.append(_alt)
+        if len(_unique) != len(potential_alternatives):
+            print(f"Deduplicated {len(potential_alternatives)} zener candidates down to "
+                  f"{len(_unique)} unique part numbers.")
+        potential_alternatives = _unique
     if not potential_alternatives:
-        return []
+        return _no_cross(competitor_specs, "no TI Zener within the voltage, tolerance and power limits")
 
     sorted_alternatives = sorted(
         potential_alternatives,
         key=lambda x: (x["score"], x["is_package_match"], x["is_automotive"] == comp_is_automotive, -x["vz_diff"]),
         reverse=True,
     )
+    
     print("Top potential Zener alternatives:")
     for i, alt in enumerate(sorted_alternatives[:5]):
         print(f"{i+1}. {alt['part_number']} - Score: {round(alt['score'], 1)}, PkgMatch: {alt['is_package_match']}, Auto: {alt['is_automotive']}, Vz: {alt['vz']} ({alt['vz_diff']:.1f}% off), Tol: {alt['tolerance']}, Pd: {alt['pd']}")
@@ -2160,6 +2206,79 @@ def _esd_top_match_bonus(ti_esd, comp_esd):
         return SCORE_ESD_TOP_MATCH
     return 0
 
+
+def _mmbz_key(part_name):
+    """
+    ('15', 'VAL') for an MMBZ clamp, None for anything else.
+
+        MMBZ15VALT1G    -> ('15', 'VAL')
+        MMBZ27VCLDBZRQ1 -> ('27', 'VCL')
+        MMBZ15VAL-Q1    -> ('15', 'VAL')
+        MMBZ5V6ALT1     -> None          (no VAL/VCL token)
+
+    Both halves of the key are load-bearing. VAL and VCL are different clamps
+    and never substitute for one another, and the number has to be the same
+    number -- MMBZ15 does not cross to MMBZ27.
+    """
+    m = MMBZ_KEY_RE.match(re.sub(r'[\W_]+', '', str(part_name or "").upper()))
+    return (m.group(1), "V" + m.group(2)) if m else None
+
+
+def find_mmbz_direct_cross(competitor_specs, ti_specs_df):
+    """
+    The TI part that carries the same MMBZ name as the competitor, if there is
+    one. Returns the usual list-of-alternatives shape, empty when the
+    competitor is not an MMBZ clamp or TI has no part under that name.
+
+    This deliberately sits outside the parametric search. An MMBZ15VAL
+    competitor and TI's MMBZ15VAL are the same part by name, but TI's row
+    states Vrwm 12 V against the competitor's 15 V -- 20% apart, outside the
+    15% band, so the ordinary search drops it before scoring. The two figures
+    are measured differently, not genuinely 3 V apart, and no widening of the
+    band fixes that without letting unrelated parts through. A name this
+    specific is better evidence than the numbers, so it short-circuits them.
+    """
+    comp_key = _mmbz_key(competitor_specs.get("Device Name", ""))
+    if comp_key is None or ti_specs_df is None or ti_specs_df.empty:
+        return []
+
+    pn_col = next((c for c in ti_specs_df.columns
+                   if "product or part number" in str(c).lower()), None)
+    if not pn_col:
+        return []
+
+    comp_is_automotive = is_automotive_grade(competitor_specs.get("Grade", "-"))
+    hits = []
+    for _, ti_row in ti_specs_df.iterrows():
+        ti_name = safe_strip(ti_row.get(pn_col))
+        if _mmbz_key(ti_name) != comp_key:
+            continue
+        ti_is_automotive = str(ti_name).upper().replace(" ", "").endswith("-Q1")
+        hits.append({
+            "part_number": ti_name,
+            "score": 0,
+            "is_package_match": True,
+            "is_automotive": ti_is_automotive,
+            "exact_vrw_match": True,
+            "v_clamp": to_numeric_val(str(ti_row.get("Clamping voltage (V)", "inf"))),
+            "capacitance": to_numeric_val(str(ti_row.get("IO capacitance (typ) (pF)", "inf"))),
+            "vrw": str(ti_row.get("Vrwm (V)", "-")),
+            "direction": safe_strip(str(ti_row.get("Bi-/uni-directional", "-"))).capitalize(),
+            "package": safe_strip(ti_row.get("Package name")),
+            "esd": to_numeric_val(str(ti_row.get("IEC 61000-4-2 contact (k±V)", "0")), default_if_error=0),
+            # The name match IS the cross, so the grade is not up for debate.
+            "force_replacement_code": "S",
+        })
+
+    if not hits:
+        return []
+
+    # Grade still decides which of the pair leads: a commercial competitor
+    # takes the commercial part, an automotive one takes the -Q1.
+    hits.sort(key=lambda h: h["is_automotive"] == comp_is_automotive, reverse=True)
+    print(f"MMBZ name match - '{competitor_specs.get('Device Name', '')}' crosses "
+          f"directly to {', '.join(h['part_number'] for h in hits[:3])} (S).")
+    return hits[:3]
 # A direction match is what makes a part a drop-in, so it outweighs a raw
 # parameter win: a bidirectional TI part with a better ESD rating should not
 # take the cross from a unidirectional part that matches the competitor.
@@ -2172,7 +2291,10 @@ SCORE_DIRECTION_MATCH = 4000
 # match over a better one.
 SCORE_VRWM_HEADROOM = 50
 
-MMBZ_VARIANT_RE = re.compile(r'^MMBZ\d*(V[A-Z]{2})')
+# MMBZ clamps cross by NAME, not by parametrics: the number and the VAL/VCL
+# token both have to match. MMBZ15VALT1G -> ('15', 'VAL').
+MMBZ_KEY_RE = re.compile(r'^MMBZ(\d+)V(AL|CL)')
+
 
 # Interface families both TI and its competitors spell out in the part name.
 # Longest first, so ESD2CANFD24 is read as CANFD rather than CAN, and ETHERNET
@@ -2195,16 +2317,6 @@ def _interface_family(part_name):
             return token
     return None
 
-def _mmbz_variant(part_name):
-    """
-    The clamp-family token out of an MMBZ part number, or None for anything
-    that is not one: MMBZ27VALQ -> VAL, MMBZ27VCLDBZRQ1 -> VCL.
-
-    The families are not interchangeable, so a VAL competitor has to take the
-    VAL part and a VCL the VCL, whatever the parametrics say.
-    """
-    m = MMBZ_VARIANT_RE.match(re.sub(r'[\W_]+', '', str(part_name).upper()))
-    return m.group(1) if m else None
 
 def _row_is_package_match(comp_pkg_alias, ti_row_df):
     """
@@ -2230,7 +2342,7 @@ def find_ti_alternatives(competitor_specs, ti_specs_df):
     comp_device_name = competitor_specs.get("Device Name", "-")
     if is_no_cross_part(comp_device_name):
         print(f"'{comp_device_name}' starts with a no-cross prefix - not crossed.")
-        return []
+        return _no_cross(competitor_specs, "through-hole diode - TI's portfolio is surface-mount only")
 
     # SMx (SMA/SMB/SMC/SMD/SMF/SM8) and DO- bodies are never crossed. Both the
     # normalized package and the canonical code are checked: normalization
@@ -2239,10 +2351,10 @@ def find_ti_alternatives(competitor_specs, ti_specs_df):
     if is_blocked_competitor_package(competitor_specs.get("Package")) or \
             is_blocked_competitor_package(competitor_specs.get("Canonical Package")):
         print(f"'{comp_device_name}' is an SMx / DO- package - not crossed.")
-        return []
+        return _no_cross(competitor_specs, f"{_comp_pkg_text(competitor_specs)} package - TI has no part in this body")
     
     if ti_specs_df is None or ti_specs_df.empty:
-        return []
+        return _no_cross(competitor_specs, "TI parametric data is unavailable")
     ti_specs_df.columns = ti_specs_df.columns.str.strip()
 
     comp_grade = competitor_specs.get("Grade", "-").lower()
@@ -2280,7 +2392,7 @@ def find_ti_alternatives(competitor_specs, ti_specs_df):
     VRWM_TOLERANCE_PERCENT = 15
     if comp_vrw_numeric is not None and 'Vrwm (V)' in base_ti_df_for_search.columns:
         vrwm_matched_indices = base_ti_df_for_search['Vrwm (V)'].apply(
-            lambda ti_vrwm: is_similar_voltage(str(ti_vrwm), comp_vrw_str, tolerance_percent=VRWM_TOLERANCE_PERCENT, two_sided=False)
+            lambda ti_vrwm: is_similar_voltage(comp_vrw_str, str(ti_vrwm), tolerance_percent=VRWM_TOLERANCE_PERCENT, two_sided=False)
         )
         vrwm_matches_df = base_ti_df_for_search[vrwm_matched_indices].copy()
         print(f"Found {len(vrwm_matches_df)} TI parts with Vrwm within {VRWM_TOLERANCE_PERCENT}% tolerance.")
@@ -2353,7 +2465,7 @@ def find_ti_alternatives(competitor_specs, ti_specs_df):
         if comp_vrw_numeric is None:
             vrw_filter_passed = True
         else:
-            vrw_filter_passed = is_similar_voltage(ti_vrw_str_excel, comp_vrw_str, tolerance_percent=VRWM_TOLERANCE_PERCENT, two_sided=False)
+            vrw_filter_passed = is_similar_voltage(comp_vrw_str, ti_vrw_str_excel, tolerance_percent=VRWM_TOLERANCE_PERCENT, two_sided=False)
 
         ti_direction_raw = safe_strip(str(ti_row.get("Bi-/uni-directional", ""))).lower()
         ti_direction = "unidirectional" if "uni-directional" in ti_direction_raw else \
@@ -2464,7 +2576,17 @@ def find_ti_alternatives(competitor_specs, ti_specs_df):
             return pn.replace("-Q1", "") if pn.upper().endswith("-Q1") else pn
         final_alternatives = []
         processed_base_names = set()
-        sorted_for_dedup = sorted(potential_alternatives, key=lambda x: x['score'], reverse=True)
+        # Package match leads the key, so the row kept for a GPN listed in
+        # several bodies is the one in the competitor's package. Score alone
+        # happens to give the same answer today -- the +6000/+2000 package
+        # bonus is the only term that differs between rows of one part -- but
+        # that is a coincidence of the weights, not a guarantee.
+        sorted_for_dedup = sorted(
+            potential_alternatives,
+            key=lambda x: (x.get("is_package_match", False),
+                           x.get("pkg_only_match", False),
+                           x['score']),
+            reverse=True)
         for alt in sorted_for_dedup:
             base_name = get_base_part_number(alt["part_number"])
             if base_name in processed_base_names:
@@ -2499,15 +2621,26 @@ def find_ti_alternatives(competitor_specs, ti_specs_df):
         potential_alternatives = final_alternatives
 
     if not potential_alternatives:
-        print("Found 0 potential TI alternatives after filtering and scoring.")
         _not_considered = len(base_ti_df_for_search) - len(target_df_for_params)
         print(f"  Rejected by filter (a part can fail more than one): {reject_counts}")
         if _not_considered > 0:
             print(f"  A further {_not_considered} TI parts were never considered - no package "
                   f"match and Vrwm outside tolerance of {comp_vrw_str}.")
-        return []
+        # Name the filter(s) that actually did the rejecting, so the reason is
+        # "no TI part within standoff voltage (Vrwm)" rather than a bare "none
+        # found". The direction counter is excluded: it scores, never rejects.
+        _hit = [_REJECT_LABELS[k] for k, v in reject_counts.items()
+                if v and k in _REJECT_LABELS]
+        if _hit:
+            _detail = " and ".join([", ".join(_hit[:-1]), _hit[-1]] if len(_hit) > 1 else _hit)
+            return _no_cross(competitor_specs, f"no TI part within {_detail}")
+        if _not_considered > 0:
+            return _no_cross(
+                competitor_specs,
+                f"no TI part matches {_comp_pkg_text(competitor_specs)} package "
+                f"with Vrwm near {comp_vrw_str}")
+        return _no_cross(competitor_specs, "no TI part met the cross criteria")
     
-    comp_mmbz_variant = _mmbz_variant(comp_device_name)
     comp_interface_family = _interface_family(comp_device_name)
     # An SMA / SMB competitor crosses only into its own body, so anything
     # without a package match is dropped outright rather than ranked lower.
@@ -2520,7 +2653,7 @@ def find_ti_alternatives(competitor_specs, ti_specs_df):
         potential_alternatives = _kept
         if not potential_alternatives:
             print("Found 0 potential TI alternatives after filtering and scoring.")
-            return []
+            return _no_cross(competitor_specs, f"no TI part in the competitor's {_comp_pkg_text(competitor_specs)} package")
         
     sorted_alternatives = sorted(
         potential_alternatives,
@@ -2534,12 +2667,6 @@ def find_ti_alternatives(competitor_specs, ti_specs_df):
             # A package match is the difference between a Q and a P, so every
             # Q outranks every P regardless of score. A part in the wrong body
             # is not a drop-in however well it scores parametrically.
-
-            # MMBZ clamp families cross like-for-like: a VAL competitor takes
-            # the VAL part, a VCL the VCL. Ranked above the score so a better
-            # parametric fit in the wrong family cannot take the cross.
-            (comp_mmbz_variant is not None
-             and _mmbz_variant(alt["part_number"]) == comp_mmbz_variant),
             (comp_interface_family is not None
              and _interface_family(alt["part_number"]) == comp_interface_family),
             alt["score"],
@@ -3068,6 +3195,26 @@ VRW_S_TOLERANCE_PERCENT = 10.0
 # How much more capacitance a TI part may carry and still be a drop-in, as a
 # multiple of the competitor's.
 CAP_S_MAX_RATIO = 1.5
+
+REPLACEMENT_CODE_RANK = {"S": 0, "Q": 1, "P": 2}
+
+
+def order_by_replacement_code(alt_specs_list, alt_codes):
+    """
+    Reorders the paired alternative/code lists so the table reads S, then Q,
+    then P.
+
+    The cross grade is the headline judgement, so it outranks the parametric
+    score for display: an S is a drop-in and belongs in the first column even
+    when a Q scored higher. The sort is stable, so score order survives among
+    alternatives sharing a grade, and anything with an unrecognised code (or
+    "-") sorts last rather than being dropped.
+    """
+    order = sorted(
+        range(len(alt_codes)),
+        key=lambda i: REPLACEMENT_CODE_RANK.get(str(alt_codes[i]).strip().upper(), 3),
+    )
+    return [alt_specs_list[i] for i in order], [alt_codes[i] for i in order]
 
 def _get_replacement_type(comp_specs, ti_alt_specs, is_zener, is_package_match):
     # No package match is what P means. Reaching this function at all means the
@@ -3657,6 +3804,7 @@ def main():
 
             is_zener_part_batch = "zener" in comp_specs.get("Source File", "").lower()
             original_display_package = comp_specs.get("Package", "-")
+            comp_specs["Original Package"] = original_display_package
 
             if is_zener_part_batch:
                 comp_specs["Package"] = _canonical_to_ti_pkg_with_pins(comp_specs.get("Canonical Package") or _classify_digikey_package(original_display_package, "")) or normalize_package(original_display_package)
@@ -3782,6 +3930,7 @@ def main():
                 if comp_specs:
                     is_competitor_zener = "zener" in comp_specs.get("Source File", "").lower()
                     original_display_package = comp_specs.get("Package", "-")
+                    comp_specs["Original Package"] = original_display_package
 
                     ti_alternatives_list = []
                     if is_competitor_zener:
@@ -3881,6 +4030,7 @@ def main():
             ("Price ($/ku)", "Price ($/ku)"),
         ]
         original_display_package = comp_specs.get("Package", "-")
+        comp_specs["Original Package"] = original_display_package
         comp_specs["Package"] = _canonical_to_ti_pkg_with_pins(comp_specs.get("Canonical Package") or _classify_digikey_package(original_display_package, "")) or normalize_package(original_display_package)
         print(f"\nOriginal Pkg: '{original_display_package}' -> Normalized: '{comp_specs['Package']}'")
         ti_alternative_opns = find_ti_zener_alternatives(comp_specs, ti_zener_specs_df)
@@ -3901,6 +4051,7 @@ def main():
             ("Price ($/ku)", "Price ($/ku)")
         ]
         original_display_package = comp_specs.get("Package", "-")
+        comp_specs["Original Package"] = original_display_package
         comp_specs["Package"] = _canonical_to_ti_pkg_with_pins(comp_specs.get("Canonical Package") or _classify_digikey_package(original_display_package, "")) or normalize_package(original_display_package)
         print(f"\nOriginal Pkg: '{original_display_package}' -> Normalized: '{comp_specs['Package']}'")
         ti_alternative_opns = find_ti_alternatives(comp_specs, ti_specs_df)
@@ -3952,15 +4103,16 @@ def main():
     # An S cross beats a higher-scoring Q or P. The list is already in score
     # order, so the first S in it is the best-scoring one; move it to the front
     # so the primary column of the table is the strongest cross available.
-    if ti_alternative_codes and ti_alternative_codes[0] != "S" and "S" in ti_alternative_codes:
-        s_index = ti_alternative_codes.index("S")
-        promoted_name = ti_alternatives_specs_list[s_index].get(
-            "OPN", ti_alternatives_specs_list[s_index].get("Device Name", "?"))
-        displaced_code = ti_alternative_codes[0]
-        for sequence in (ti_alternatives_specs_list, ti_alternative_codes):
-            sequence.insert(0, sequence.pop(s_index))
-        print(f"--> Promoted '{promoted_name}' to TI Alt 1: it is an S cross, "
-              f"the higher-scored part was only a {displaced_code}.")
+        # An S cross beats a higher-scoring Q or P. The list is already in score
+    # order, so sorting by grade keeps the best-scoring part within each grade.
+    # This moves every grade, not just the first S: a Q must also outrank a P.
+    if ti_alternative_codes:
+        _before = list(ti_alternative_codes)
+        ti_alternatives_specs_list, ti_alternative_codes = order_by_replacement_code(
+            ti_alternatives_specs_list, ti_alternative_codes)
+        if ti_alternative_codes != _before:
+            print(f"--> Reordered alternatives by cross grade: "
+                  f"{' '.join(_before)} -> {' '.join(ti_alternative_codes)}.")
 
     if "Direction" not in comp_specs:
         comp_specs["Direction"] = "-"
@@ -4054,9 +4206,10 @@ def main():
         code_row = ["Replacement Code", "-"] + ti_alternative_codes
         code_row += ["-"] * (3 - len(ti_alternative_codes))
         table_data.append(code_row)
-
     if not ti_alternative_opns:
-        print("\nNo suitable TI alternatives found based on the criteria.")
+        # No alternatives means no table: a grid of dashes says nothing the
+        # reason does not say better.
+        print(f"\nNo cross: {comp_specs.get(NO_CROSS_REASON_KEY, 'no TI part met the cross criteria')}")
     else:
         print("\n--- Comparison Table ---")
         print(tabulate(table_data, headers=headers, tablefmt="grid"))

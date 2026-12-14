@@ -514,6 +514,7 @@ def categorize_part(part_str, competitor_name, ctx):
 
     # Normalize the competitor package the same way the batch modes do.
     original_display_package = comp_specs.get("Package", "-")
+    comp_specs["Original Package"] = original_display_package
     comp_specs["Package"] = _canonical_to_ti_pkg_with_pins(
         comp_specs.get("Canonical Package") or _classify_digikey_package(original_display_package, "")
     ) or normalize_package(original_display_package)

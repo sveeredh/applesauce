@@ -271,6 +271,30 @@
   }
   .error-msg.visible { display: block; }
 
+  /* No cross: the reason stands in for the comparison table, so it has to
+     read as the result rather than as an error. */
+  .no-cross-msg {
+    display: none;
+    padding: 18px 22px;
+    background: var(--light);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--red);
+    border-radius: var(--radius);
+  }
+  .no-cross-msg.visible { display: block; }
+  .no-cross-msg .no-cross-part {
+    font-family: var(--mono);
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--dark);
+  }
+  .no-cross-msg .no-cross-reason {
+    font-size: 14px;
+    color: var(--mid);
+    margin-top: 6px;
+    line-height: 1.5;
+  }
+
   .results-container { display: none; margin-top: 28px; }
   /* Grows with the table inside, from a 1000px floor up to the full page
      width, and centred. The title and Copy button sit on the table's edges,
@@ -469,6 +493,8 @@
            <button class="action-btn" id="download-btn" onclick="downloadCSV()">Download CSV</button>
         </div>
       </div>
+      <div class="no-cross-msg" id="no-cross-msg"></div>
+
       <div class="spec-table-wrap" id="spec-results-wrapper"><table class="spec-table" id="spec-table"></table></div>
       
       <div id="batch-table-container">
@@ -507,6 +533,7 @@ const fileRemoveBtn = document.getElementById('file-remove-btn');
 const batchTableContainer = document.getElementById('batch-table-container');
 const seeAllContainer = document.getElementById('see-all-container');
 const seeAllBtn = document.getElementById('see-all-btn');
+const noCrossMsg = document.getElementById('no-cross-msg');
 
 // --- State Management ---
 let inputFile = null;
@@ -814,6 +841,7 @@ function hideAllResults() {
   document.getElementById("results-container").classList.remove("visible");
   batchTableContainer.classList.remove('is-truncated');
   seeAllContainer.style.display = 'none';
+  noCrossMsg.classList.remove('visible');
 }
 
 // --- Real Progress Bar Logic ---
@@ -887,6 +915,25 @@ async function submitBatch() {
 // --- Result Display ---
 function displaySpecResults(data) {
   const table = document.getElementById("spec-table");
+
+  // No alternatives means there is nothing to compare, so no table is drawn at
+  // all -- a header row over an empty body is worse than saying why. The
+  // backend sends the reason it recorded; Copy goes with the table it copies.
+  if (data.no_cross) {
+    noCrossMsg.innerHTML = `
+      <div class="no-cross-part">${escapeHtml(data.competitor_part || '')} &mdash; no cross</div>
+      <div class="no-cross-reason">${escapeHtml(data.no_cross_reason || 'no TI part met the cross criteria')}</div>`;
+    noCrossMsg.classList.add('visible');
+    table.innerHTML = '';
+    document.getElementById("results-title").textContent = "Result";
+    document.getElementById("spec-results-wrapper").style.display = 'none';
+    batchTableContainer.style.display = 'none';
+    document.getElementById('results-actions').style.display = 'none';
+    document.getElementById("results-container").classList.add("visible");
+    return;
+  }
+
+  noCrossMsg.classList.remove('visible');
   table.innerHTML = `
     <thead><tr>
       <th>Parameter</th><th class="comp-col"><span class="th-wrap">Competitor (${data.competitor_name || data.competitor_part})</span></th>
@@ -911,6 +958,7 @@ function displaySpecResults(data) {
 
 function displayBatchResults(results) {
   const table = document.getElementById("batch-table");
+  noCrossMsg.classList.remove('visible');
   table.innerHTML = `
     <thead><tr>
       <th>Part</th><th>Competitor</th><th>TI Alt 1</th><th>TI Alt 2</th><th>TI Alt 3</th><th>Reason</th>
