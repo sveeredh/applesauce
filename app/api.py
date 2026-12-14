@@ -301,6 +301,42 @@ def _run_cross(part, competitor):
 def _alt_names(alt_specs_list):
     return [s.get("OPN", s.get("Device Name", "-")) for s in alt_specs_list]
 
+# S/Q/P spelled out, for the batch sheet. The single-part table shows the bare
+# letter in its own row; a batch row has no legend beside it, so it carries the
+# meaning with it.
+REPLACEMENT_CODE_MEANING = {
+    "S": "Drop-in replacement",
+    "Q": "Pin-to-pin replacement",
+    "P": "Similar functionality",
+}
+
+# Cells the plan sheet passes through as typed and that say nothing.
+_BLANKISH = ("", "-", "N/A", "NA", "NAN", "NONE", "TBD")
+
+
+def _cross_meaning(code):
+    text = str(code or "").strip().upper()
+    meaning = REPLACEMENT_CODE_MEANING.get(text)
+    return f"{text}: {meaning}" if meaning else "-"
+
+
+def _availability(specs):
+    """
+    One cell saying when the part can be had. _run_cross has already stamped
+    every alternative with Sampling Date and RTM Date -- RELEASED_RTM_TEXT and a
+    blank sampling date for a released part, the plan sheet's own strings for an
+    unreleased one, which may be "N/A" or empty.
+    """
+    rtm = str(specs.get("RTM Date", "") or "").strip()
+    sampling = str(specs.get("Sampling Date", "") or "").strip()
+    if rtm == RELEASED_RTM_TEXT:
+        return RELEASED_RTM_TEXT
+    parts = []
+    if sampling.upper() not in _BLANKISH:
+        parts.append(f"Sampling {sampling}")
+    if rtm.upper() not in _BLANKISH:
+        parts.append(f"RTM {rtm}")
+    return " / ".join(parts) or "-"
 
 # -- Endpoints ---------------------------------------------------------------
 @app.route("/competitors", methods=["GET"])
@@ -413,8 +449,8 @@ def _process_batch_job(job_id, df):
         result = {
             "part": part,
             "competitor": canonical_competitor_name(competitor),
-            "alt1": "-", "alt2": "-", "alt3": "-",
-            "code1": "-", "code2": "-", "code3": "-",
+            "alt1": "-", "code1": "-", "cross1": "-", "avail1": "-",
+            "alt2": "-", "code2": "-", "cross2": "-", "avail2": "-",
             "reason": "",
         }
         if not part or part.lower() == "nan":
@@ -439,11 +475,18 @@ def _process_batch_job(job_id, df):
                 elif not alt_specs_list:
                     result["reason"] = comp_specs.get(NO_CROSS_REASON_KEY) or REASON_SPEC_GAP
 
-            opns = _alt_names(alt_specs_list) + ["-", "-", "-"]
-            codes = list(alt_codes) + ["-", "-", "-"]
+                    # Two alternates, not three. The slice happens HERE and not in
+            # _run_cross: that function orders by S/Q/P only after fetching all
+            # three, so cutting earlier would drop an S that ranked third on
+            # score. By this point the list is already S, Q, P.
+            opns = _alt_names(alt_specs_list) + ["-", "-"]
+            codes = list(alt_codes) + ["-", "-"]
+            avails = [_availability(s) for s in alt_specs_list] + ["-", "-"]
             result.update({
-                "alt1": opns[0], "alt2": opns[1], "alt3": opns[2],
-                "code1": codes[0], "code2": codes[1], "code3": codes[2],
+                "alt1": opns[0], "code1": codes[0],
+                "cross1": _cross_meaning(codes[0]), "avail1": avails[0],
+                "alt2": opns[1], "code2": codes[1],
+                "cross2": _cross_meaning(codes[1]), "avail2": avails[1],
             })
 
         chunk_results.append(result)
